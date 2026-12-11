@@ -316,10 +316,13 @@ class App:
         st = self.scanner.get(path)
         base_tag = "drive" if self.tree.parent(iid) == "" else "idle"
         kind = self.kind.get(iid, "")
+        state = self.scanner.state(path)   # includes everything below it
         if st is None:
+            if state == SCANNING:          # queued behind scans inside it
+                return ("", "", "", "", "scanning…"), (SCANNING + kind,)
             return ("", "", "", "", ""), (base_tag + kind,)
         pct = self._pct(iid, st.size)
-        state = SCANNING if st.busy else st.state
+        state = state or st.state
         if state == SCANNING:
             status = "scanning…"
         elif state == CANCELLED:
@@ -497,7 +500,7 @@ class App:
         if iid in self.folder_items:
             st = self.scanner.get(path)
             detail = ""
-            if st is not None and st.state == DONE and not st.busy:
+            if st is not None and self.scanner.state(path) == DONE:
                 detail = (f"\n\n{human(st.size)} in {st.files:,} files and "
                           f"{st.folders:,} subfolders.")
             if not messagebox.askyesno(

@@ -34,11 +34,6 @@ class DirStats:
     folders: int = 0       # number of subfolders below this folder (so far)
     errors: int = 0        # folders that could not be read
     state: str = SCANNING
-    pending: int = 0       # rescans running somewhere below this folder
-
-    @property
-    def busy(self) -> bool:
-        return self.state == SCANNING or self.pending > 0
 
 
 @dataclass
@@ -46,6 +41,7 @@ class ScanJob:
     root: str
     cancel: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
+    reuse: bool = False    # keep complete subfolders instead of re-reading them
 
 
 def is_within(path: str, root: str) -> bool:
@@ -65,9 +61,21 @@ def _is_link_or_junction(entry: os.DirEntry) -> bool:
 
 
 class Scanner:
+    """Scans folders in background jobs.
+
+    Every job works the same way: it removes the cached results at and below
+    its folder, subtracts them from the cached ancestor folders, and adds the
+    fresh results to those ancestors as it scans. Jobs never overlap: a job
+    for a folder first cancels (and waits for) any job inside that folder,
+    and a folder inside a running job is left to that job.
+    """
+
     def __init__(self, max_workers: int = 4) -> None:
         self.cache: dict[str, DirStats] = {}
         self.jobs: dict[str, ScanJob] = {}
+        # Roots of jobs that ended cancelled -> their root stats. A folder is
+        # partial while any such root below it still has those stats cached.
+        self.partial: dict[str, DirStats] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=max_workers,
                                         thread_name_prefix="scan")
@@ -76,18 +84,36 @@ class Scanner:
     def get(self, path: str) -> DirStats | None:
         return self.cache.get(norm(path))
 
-    def start(self, path: str) -> bool:
-        """Start scanning `path` unless it is already done or in progress."""
+    def state(self, path: str) -> str | None:
+        """Status of a folder including everything below it.
+
+        SCANNING while any scan at or below it is still running, CANCELLED
+        (partial) while anything below it was left unfinished, else DONE.
+        None if the folder has no results.
+        """
         key = norm(path)
         with self._lock:
-            existing = self.cache.get(key)
-            if existing and existing.state in (DONE, SCANNING):
+            st = self.cache.get(key)
+            if st is None:
+                job = self.jobs.get(key)   # started, waiting for inner scans
+                return SCANNING if job and not job.finished.is_set() else None
+            if st.state == SCANNING or self._active_within(key):
+                return SCANNING
+            if st.state == CANCELLED or self._partial_within(key):
+                return CANCELLED
+            return DONE
+
+    def start(self, path: str) -> bool:
+        """Scan `path` unless it is complete or a running scan covers it."""
+        key = norm(path)
+        with self._lock:
+            st = self.cache.get(key)
+            if st is not None and st.state == DONE and not self._partial_within(key):
                 return False
-            job = ScanJob(root=key)
-            self.jobs[key] = job
-            # Mark as scanning immediately so the GUI colors it right away.
-            self.cache[key] = DirStats(state=SCANNING)
-        self._pool.submit(self._run, job)
+            if self._active_covering(key):
+                return False
+            job, previous = self._register(key, reuse=True)
+        self._launch(job, previous)
         return True
 
     def cancel(self, path: str) -> None:
@@ -98,41 +124,24 @@ class Scanner:
     def rescan(self, path: str) -> str:
         """Scan `path` again from disk and correct every cached ancestor.
 
-        The old totals of `path` are subtracted from its cached parent
-        folders, and the fresh scan adds its results to them as it goes, so
-        parents end up with the right values without being rescanned.
-        Returns the folder actually being rescanned (an enclosing folder if
-        its scan was still running, since that scan is restarted instead).
+        Returns the folder actually being rescanned: an enclosing folder if
+        its scan was still running, since that scan is restarted instead.
         """
         key = norm(path)
         with self._lock:
-            # A running scan of an enclosing folder would count this subtree
-            # again, so restart that scan instead.
             for root in sorted(self.jobs, key=len):
                 if not self.jobs[root].finished.is_set() and is_within(key, root):
                     key = root
                     break
-            previous = [j for r, j in self.jobs.items()
-                        if not j.finished.is_set() and is_within(r, key)]
-            for j in previous:
-                j.cancel.set()
-            job = ScanJob(root=key)
-            self.jobs[key] = job
-        if previous:
-            # Wait off the pool so queued, cancelled jobs can still run and end.
-            threading.Thread(target=self._submit_after, args=(previous, job),
-                             daemon=True).start()
-        else:
-            self._submit_rescan(job)
+            job, previous = self._register(key)
+        self._launch(job, previous)
         return key
 
     def forget_file(self, path: str, size: int) -> None:
         """A file was deleted: subtract it from every cached ancestor folder."""
         key = norm(path)
         with self._lock:
-            covered = any(not j.finished.is_set() and is_within(key, r)
-                          for r, j in self.jobs.items())
-            if not covered:
+            if not self._active_covering(key):
                 for anc in self._cached_ancestors(key):
                     anc.size -= size
                     anc.files -= 1
@@ -141,29 +150,57 @@ class Scanner:
         self.rescan(os.path.dirname(key))
 
     def active_jobs(self) -> int:
-        return sum(1 for j in self.jobs.values() if not j.finished.is_set())
+        with self._lock:
+            return sum(1 for j in self.jobs.values() if not j.finished.is_set())
 
     def shutdown(self) -> None:
-        for job in self.jobs.values():
+        with self._lock:
+            jobs = list(self.jobs.values())
+        for job in jobs:
             job.cancel.set()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     # ------------------------------------------------------------ internals
-    def _run(self, job: ScanJob) -> None:
-        try:
-            root_stats = self.cache.get(job.root) or DirStats()
-            self._scan_dir(job.root, [], job.cancel, root_stats)
-        finally:
-            job.finished.set()
+    # Methods named _..._within / _covering / _register expect the lock held.
+    def _active_within(self, key: str) -> bool:
+        return any(not j.finished.is_set() and is_within(r, key)
+                   for r, j in self.jobs.items())
+
+    def _active_covering(self, key: str) -> bool:
+        return any(not j.finished.is_set() and is_within(key, r)
+                   for r, j in self.jobs.items())
+
+    def _partial_within(self, key: str) -> bool:
+        return any(is_within(r, key) and self.cache.get(r) is st
+                   for r, st in self.partial.items())
+
+    def _register(self, key: str, reuse: bool = False) -> tuple[ScanJob, list[ScanJob]]:
+        """New job for `key`; cancels the running jobs inside it."""
+        for r in [r for r, j in self.jobs.items() if j.finished.is_set()]:
+            del self.jobs[r]
+        previous = [j for r, j in self.jobs.items() if is_within(r, key)]
+        for j in previous:
+            j.cancel.set()
+        job = ScanJob(root=key, reuse=reuse)
+        self.jobs[key] = job
+        return job, previous
+
+    def _launch(self, job: ScanJob, previous: list[ScanJob]) -> None:
+        if previous:
+            # Wait off the pool so queued, cancelled jobs can still run and end.
+            threading.Thread(target=self._submit_after, args=(previous, job),
+                             daemon=True).start()
+        else:
+            self._submit(job)
 
     def _submit_after(self, previous: list[ScanJob], job: ScanJob) -> None:
         for j in previous:
             j.finished.wait()
-        self._submit_rescan(job)
+        self._submit(job)
 
-    def _submit_rescan(self, job: ScanJob) -> None:
+    def _submit(self, job: ScanJob) -> None:
         try:
-            self._pool.submit(self._run_rescan, job)
+            self._pool.submit(self._run, job)
         except RuntimeError:  # pool shut down
             job.finished.set()
 
@@ -180,59 +217,75 @@ class Scanner:
             cur = parent
         return result
 
-    def _take_subtree(self, key: str) -> DirStats | None:
-        """Remove cached entries at/below `key`; return what they contributed
-        to the ancestors (None if nothing was cached). Caller holds the lock."""
-        keys = [k for k in self.cache if is_within(k, key)]
-        if not keys:
-            return None
-        if key in self.cache:
-            tops = [key]
-        else:
-            # Only the topmost cached entries were rolled up into ancestors.
-            tops, last = [], None
-            for k in sorted(keys, key=lambda k: k.replace(os.sep, "\0")):
-                if last is None or not is_within(k, last):
-                    tops.append(k)
-                    last = k
-        total = DirStats()
-        for k in tops:
-            st = self.cache[k]
-            total.size += st.size
-            total.files += st.files
-            total.folders += st.folders
-            total.errors += st.errors
-        for k in keys:
-            del self.cache[k]
-        return total
+    def _take_subtree(self, key: str, reuse: bool = False
+                      ) -> tuple[DirStats | None, list[str]]:
+        """Remove cached entries at/below `key`. Caller holds the lock.
 
-    def _run_rescan(self, job: ScanJob) -> None:
+        Returns what they contributed to the ancestors (None if nothing was
+        cached) and, with `reuse`, the complete subfolders (done, nothing
+        partial below them) that stay cached so the scan can roll up their
+        totals instead of re-reading them.
+        """
+        # Sorted so every folder is directly followed by its descendants.
+        keys = sorted((k for k in self.cache if is_within(k, key)),
+                      key=lambda k: k.replace(os.sep, "\0"))
+        total = DirStats() if keys else None
+        keep: list[str] = []
+        top = None
+        for k in keys:
+            st = self.cache[k]
+            if top is None or not is_within(k, top):
+                top = k  # topmost entry: what was rolled up into ancestors
+                total.size += st.size
+                total.files += st.files
+                total.folders += st.folders
+                total.errors += st.errors
+            if keep and is_within(k, keep[-1]):
+                continue  # inside a kept subfolder: stays
+            if (reuse and k != key and st.state == DONE
+                    and not self._partial_within(k)):
+                keep.append(k)
+                continue
+            del self.cache[k]
+        for r in [r for r in self.partial if is_within(r, key)]:
+            del self.partial[r]
+        return total, keep
+
+    def _drop(self, key: str) -> None:
+        """Forget cached entries at/below `key` (no totals adjusted)."""
+        with self._lock:
+            for k in [k for k in self.cache if is_within(k, key)]:
+                del self.cache[k]
+
+    def _run(self, job: ScanJob) -> None:
         key = job.root
         try:
+            if job.cancel.is_set():
+                return  # superseded before it started; nothing was touched
             with self._lock:
-                old = self._take_subtree(key)
+                old, kept = self._take_subtree(key, job.reuse)
                 ancestors = self._cached_ancestors(key)
                 gone = not os.path.isdir(key)
-                for anc in ancestors:
-                    if old is not None:
+                if old is not None:
+                    for anc in ancestors:
                         anc.size -= old.size
                         anc.files -= old.files
                         anc.folders -= old.folders
                         anc.errors -= old.errors
                         if gone:
                             anc.folders -= 1   # the folder itself is gone
-                    if not gone:
-                        anc.pending += 1
                 if gone:
                     return
                 root_stats = DirStats(state=SCANNING)
                 self.cache[key] = root_stats
-            try:
-                self._scan_dir(key, list(ancestors), job.cancel, root_stats)
-            finally:
+            self._scan_dir(key, list(ancestors), job.cancel, root_stats)
+            for k in kept:
+                if not os.path.isdir(k):
+                    self._drop(k)   # deleted since: was not rolled up
+            if job.cancel.is_set():
                 with self._lock:
-                    for anc in ancestors:
-                        anc.pending -= 1
+                    if self.cache.get(key) is root_stats:
+                        self.partial[key] = root_stats
         finally:
             job.finished.set()
 
@@ -248,14 +301,13 @@ class Scanner:
     def _scan_dir(self, path: str, stack: list[DirStats],
                   cancel: threading.Event,
                   stats: DirStats | None = None) -> None:
-        cached = self.cache.get(path)
-        if stats is None and cached is not None and cached.state == DONE:
-            # Already fully known (e.g. scanned earlier): just roll it up.
-            self._add(stack, cached.size, cached.files, cached.folders,
-                      cached.errors)
-            return
-
         if stats is None:
+            cached = self.cache.get(path)
+            if cached is not None and cached.state == DONE:
+                # Complete subfolder kept from an earlier scan: roll it up.
+                self._add(stack, cached.size, cached.files, cached.folders,
+                          cached.errors)
+                return
             stats = DirStats(state=SCANNING)
             with self._lock:
                 self.cache[path] = stats
@@ -290,7 +342,6 @@ class Scanner:
 
         stack.pop()
         stats.state = CANCELLED if cancel.is_set() else DONE
-
 
 def list_drives() -> list[str]:
     """Drive roots such as 'C:\\'."""

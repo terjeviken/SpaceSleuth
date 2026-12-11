@@ -10,13 +10,15 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scanner import DONE, Scanner  # noqa: E402
+import scanner as scanner_mod  # noqa: E402
+from scanner import CANCELLED, DONE, SCANNING, Scanner, norm  # noqa: E402
 
 TIMEOUT = 20.0
 
@@ -74,6 +76,22 @@ def change_tree(top: str) -> None:
     write(os.path.join(t, "fresh_dir", "a", "b", "f2.bin"), 1234)    # deeper tree
 
 
+class Gate:
+    """Stands in for os.scandir and holds the scan when it reaches `path`."""
+
+    def __init__(self, path: str) -> None:
+        self.path = norm(path)
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        self.real = os.scandir
+
+    def __call__(self, p):
+        if norm(p) == self.path:
+            self.reached.set()
+            self.release.wait(TIMEOUT)
+        return self.real(p)
+
+
 class ScannerRescanTest(unittest.TestCase):
     def setUp(self) -> None:
         self.base = tempfile.mkdtemp(prefix="spacesleuth_test_")
@@ -97,7 +115,7 @@ class ScannerRescanTest(unittest.TestCase):
         st = self.scanner.get(path)
         self.assertIsNotNone(st, path)
         self.assertEqual(st.state, DONE, path)
-        self.assertFalse(st.busy, path)
+        self.assertEqual(self.scanner.state(path), DONE, path)
         self.assertEqual((st.size, st.files, st.folders), disk_totals(path), path)
         self.assertEqual(st.errors, 0, path)
 
@@ -174,6 +192,190 @@ class ScannerRescanTest(unittest.TestCase):
         self.wait()
         self.assertMatchesDisk(self.target)
         self.assertMatchesDisk(self.top)
+
+
+class StatusFollowsChildrenTest(unittest.TestCase):
+    """A parent shows scanning / partial until everything below it is done."""
+
+    def setUp(self) -> None:
+        self.base = tempfile.mkdtemp(prefix="spacesleuth_test_")
+        self.top = build_tree(self.base)
+        self.target = os.path.join(self.top, "target")
+        self.sibling = os.path.join(self.top, "sibling")
+        self.slow = os.path.join(self.target, "keepdir")
+        self.scanner = Scanner()
+
+    def tearDown(self) -> None:
+        self.scanner.shutdown()
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def wait(self) -> None:
+        ScannerRescanTest.wait(self)
+
+    def states(self) -> tuple:
+        return tuple(self.scanner.state(p) for p in (self.top, self.target, self.sibling))
+
+    def held(self):
+        gate = Gate(self.slow)
+        return gate, mock.patch.object(scanner_mod.os, "scandir", gate)
+
+    def test_parent_scanning_until_child_rescan_finishes(self) -> None:
+        self.scanner.start(self.top)
+        self.wait()
+        gate, patch = self.held()
+        with patch:
+            self.scanner.rescan(self.target)
+            self.assertTrue(gate.reached.wait(TIMEOUT))
+            self.assertEqual(self.states(), (SCANNING, SCANNING, DONE))
+            gate.release.set()
+            self.wait()
+        self.assertEqual(self.states(), (DONE, DONE, DONE))
+        self.assertEqual(disk_totals(self.top)[0], self.scanner.get(self.top).size)
+
+    def test_cancelled_child_leaves_parent_partial_until_rescanned(self) -> None:
+        self.scanner.start(self.top)
+        self.wait()
+        gate, patch = self.held()
+        with patch:
+            self.scanner.rescan(self.target)
+            self.assertTrue(gate.reached.wait(TIMEOUT))
+            self.scanner.cancel(self.target)
+            gate.release.set()
+            self.wait()
+        self.assertEqual(self.states(), (CANCELLED, CANCELLED, DONE))
+
+        self.scanner.rescan(self.target)
+        self.wait()
+        self.assertEqual(self.states(), (DONE, DONE, DONE))
+        st = self.scanner.get(self.top)
+        self.assertEqual((st.size, st.files, st.folders), disk_totals(self.top))
+
+    def test_checking_partial_parent_again_completes_it(self) -> None:
+        self.scanner.start(self.top)
+        self.wait()
+        gate, patch = self.held()
+        with patch:
+            self.scanner.rescan(self.target)
+            self.assertTrue(gate.reached.wait(TIMEOUT))
+            self.scanner.cancel(self.target)
+            gate.release.set()
+            self.wait()
+        self.assertTrue(self.scanner.start(self.top))   # partial: scans again
+        self.wait()
+        self.assertEqual(self.states(), (DONE, DONE, DONE))
+        st = self.scanner.get(self.top)
+        self.assertEqual((st.size, st.files, st.folders), disk_totals(self.top))
+
+    def test_parent_started_while_child_scans_waits_for_it(self) -> None:
+        gate, patch = self.held()
+        with patch:
+            self.scanner.start(self.target)          # child first
+            self.assertTrue(gate.reached.wait(TIMEOUT))
+            self.scanner.start(self.top)             # then the parent
+            self.assertEqual(self.scanner.state(self.top), SCANNING)
+            self.assertEqual(self.scanner.state(self.target), SCANNING)
+            gate.release.set()
+            self.wait()
+        self.assertEqual(self.states(), (DONE, DONE, DONE))
+        st = self.scanner.get(self.top)
+        self.assertEqual((st.size, st.files, st.folders), disk_totals(self.top))
+
+    def test_child_inside_running_scan_is_left_to_it(self) -> None:
+        gate, patch = self.held()
+        with patch:
+            self.scanner.start(self.top)
+            self.assertTrue(gate.reached.wait(TIMEOUT))
+            self.assertFalse(self.scanner.start(self.target))
+            self.assertEqual(self.scanner.state(self.top), SCANNING)
+            gate.release.set()
+            self.wait()
+        self.assertEqual(self.states(), (DONE, DONE, DONE))
+        self.assertEqual(self.scanner.active_jobs(), 0)
+
+
+class ReuseCompleteSubfoldersTest(unittest.TestCase):
+    """Checking a parent reuses subfolders that are already complete."""
+
+    def setUp(self) -> None:
+        self.base = tempfile.mkdtemp(prefix="spacesleuth_test_")
+        self.top = build_tree(self.base)
+        self.target = os.path.join(self.top, "target")
+        self.scanner = Scanner()
+        self.read: list[str] = []
+        real = os.scandir
+
+        def counting(p):
+            self.read.append(norm(p))
+            return real(p)
+        self.patch = mock.patch.object(scanner_mod.os, "scandir", counting)
+        self.patch.start()
+
+    def tearDown(self) -> None:
+        self.patch.stop()
+        self.scanner.shutdown()
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def wait(self) -> None:
+        ScannerRescanTest.wait(self)
+
+    def read_inside(self, path: str) -> list[str]:
+        key = norm(path)
+        return [p for p in self.read if p == key or p.startswith(key + os.sep)]
+
+    def assertTopMatchesDisk(self) -> None:
+        st = self.scanner.get(self.top)
+        self.assertEqual((st.size, st.files, st.folders), disk_totals(self.top))
+        self.assertEqual(self.scanner.state(self.top), DONE)
+
+    def test_parent_does_not_reread_complete_child(self) -> None:
+        self.scanner.start(self.target)
+        self.wait()
+        self.read.clear()
+        self.scanner.start(self.top)
+        self.wait()
+        self.assertEqual(self.read_inside(self.target), [])
+        self.assertIn(norm(os.path.join(self.top, "sibling")), self.read)
+        self.assertTopMatchesDisk()
+        # The child's own results are still there and complete.
+        self.assertEqual(self.scanner.state(self.target), DONE)
+        self.assertIsNotNone(self.scanner.get(os.path.join(self.target, "keepdir")))
+
+    def test_rescan_still_rereads_everything(self) -> None:
+        self.scanner.start(self.target)
+        self.wait()
+        self.scanner.start(self.top)
+        self.wait()
+        change_tree(self.top)
+        self.read.clear()
+        self.scanner.rescan(self.top)
+        self.wait()
+        self.assertIn(norm(os.path.join(self.target, "keepdir")), self.read)
+        self.assertTopMatchesDisk()
+
+    def test_partial_child_is_read_again(self) -> None:
+        gate = Gate(os.path.join(self.target, "keepdir"))
+        with mock.patch.object(scanner_mod.os, "scandir", gate):
+            self.scanner.start(self.target)
+            self.assertTrue(gate.reached.wait(TIMEOUT))
+            self.scanner.cancel(self.target)
+            gate.release.set()
+            self.wait()
+        self.assertEqual(self.scanner.state(self.target), CANCELLED)
+        self.read.clear()
+        self.scanner.start(self.top)
+        self.wait()
+        self.assertIn(norm(os.path.join(self.target, "keepdir")), self.read)
+        self.assertTopMatchesDisk()
+
+    def test_complete_child_deleted_meanwhile_is_not_counted(self) -> None:
+        doomed = os.path.join(self.target, "doomed_dir")
+        self.scanner.start(doomed)
+        self.wait()
+        shutil.rmtree(doomed)
+        self.scanner.start(self.top)
+        self.wait()
+        self.assertIsNone(self.scanner.get(doomed))
+        self.assertTopMatchesDisk()
 
 
 try:
