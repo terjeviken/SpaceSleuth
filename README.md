@@ -24,7 +24,36 @@ or double-click `run.bat`.
 - Expanding a folder lists its subfolders **and its files** with file sizes.
   Subfolders of a scanned folder get their sizes from the same scan.
 - Click **Size** heading (or "Sort: name / size") to sort by size; **Name** heading sorts by name.
-- Right-click: Open in Explorer / Rescan.
+- Hidden items are dimmed; system items are ghosted (dimmer, italic). The attributes
+  come from the directory listing itself, so this costs no extra disk access.
+- Right-click:
+  - **Open in Explorer**
+  - **Rescan**: scans the folder fresh from disk, reloads its rows, and corrects the
+    totals of the scanned folders above it by the difference.
+  - **Delete**: files are deleted straight away; folders ask for confirmation first.
+    Deletion is permanent (not to the Recycle Bin) and runs with your own rights only.
+    Anything Windows refuses (system files, files in use, no permission) is reported
+    and left alone. The app never asks for administrator rights; use Explorer for that.
+
+## Build an executable
+
+Commit first, then double-click `build.bat` (or run it from a terminal). It:
+
+1. warns and asks if there are uncommitted changes (the exe should match a commit),
+2. runs the tests and stops if any fail,
+3. builds a single-file `SpaceSleuth.exe` with PyInstaller in a private `.venv-build`
+   (nothing is installed into your normal Python),
+4. saves it as `releases\SpaceSleuth-<commit date>-<hash>.exe`, plus
+   `releases\SpaceSleuth.exe` as the latest build.
+
+The commit is shown in the window title, so you can tell which build is running.
+`build\`, `releases\` and `.venv-build\` are not committed.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 Sizes are logical file sizes. Symlinks and junctions are not followed, so nothing
 is counted twice.
