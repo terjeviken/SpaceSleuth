@@ -21,6 +21,9 @@ or double-click `run.bat`.
   background scan of that folder. You can check several at once (up to 4 run in parallel).
 - **Orange** values = scan still running (partial totals that grow live).
   Normal color = done. Grey = cancelled (partial). Unchecking cancels a running scan.
+- The checkbox shows the status of the folder and everything below it: **orange** while
+  any scan below it is still running, **blue** when all of it is done, **grey** when
+  part of it was left unfinished.
 - Expanding a folder lists its subfolders **and its files** with file sizes.
   Subfolders of a scanned folder get their sizes from the same scan.
 - Click **Size** heading (or "Sort: name / size") to sort by size; **Name** heading sorts by name.

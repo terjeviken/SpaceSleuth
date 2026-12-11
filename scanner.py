@@ -103,6 +103,11 @@ class Scanner:
                 return CANCELLED
             return DONE
 
+    def covered(self, path: str) -> bool:
+        """True if a running scan (at `path` or above it) will reach it."""
+        with self._lock:
+            return self._active_covering(norm(path))
+
     def start(self, path: str) -> bool:
         """Scan `path` unless it is complete or a running scan covers it."""
         key = norm(path)

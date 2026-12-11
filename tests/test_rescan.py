@@ -463,6 +463,40 @@ class GuiTest(unittest.TestCase):
         st = self.app.scanner.get(self.top)
         self.assertEqual((st.size, st.files, st.folders), disk_totals(self.top))
 
+    def row(self, iid: str) -> tuple[str, str]:
+        """(status text, checkbox status) for a folder row."""
+        status = self.app.tree.item(iid, "values")[4]
+        image = str(self.app.tree.item(iid, "image")[0])
+        names = {str(img): key for key, img in self.app.img.items()}
+        return status, names[image]
+
+    def test_base_folder_shows_scanning_until_all_children_done(self) -> None:
+        gate = Gate(os.path.join(self.target, "keepdir"))
+        with mock.patch.object(scanner_mod.os, "scandir", gate):
+            self.app._toggle(self.top_iid)
+            self.assertTrue(gate.reached.wait(TIMEOUT))
+            for _ in range(20):          # let the refresh timer run
+                self.root.update()
+                time.sleep(0.02)
+            self.assertEqual(self.row(self.top_iid), ("scanning…", SCANNING))
+            gate.release.set()
+            self.pump(self.idle)
+        self.pump(lambda: self.row(self.top_iid)[0] == "done")
+        self.assertEqual(self.row(self.top_iid), ("done", DONE))
+
+    def test_checkbox_grey_while_something_below_is_partial(self) -> None:
+        target_iid = self.scan_and_expand()
+        gate = Gate(os.path.join(self.target, "keepdir"))
+        with mock.patch.object(scanner_mod.os, "scandir", gate):
+            self.app.tree.focus(target_iid)
+            self.app._rescan_selected()
+            self.assertTrue(gate.reached.wait(TIMEOUT))
+            self.app._toggle(target_iid)         # uncheck: cancels the rescan
+            gate.release.set()
+            self.pump(self.idle)
+        self.pump(lambda: self.row(self.top_iid)[1] == CANCELLED)
+        self.assertEqual(self.row(self.top_iid), ("cancelled (partial)", CANCELLED))
+
     def test_delete_file_no_prompt(self) -> None:
         target_iid = self.scan_and_expand()
         file_iid = self.child(target_iid, "doomed.bin")

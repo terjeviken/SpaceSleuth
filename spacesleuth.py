@@ -40,6 +40,7 @@ COLOR_CANCELLED = "#7a7a7a"
 COLOR_ERROR = "#e06c75"
 COLOR_FILE = "#9cb4cc"
 COLOR_DRIVE = "#7ec699"
+COLOR_CHECK_DONE = "#3794ff"
 
 # Windows file attributes (read from the directory listing, no extra I/O)
 FILE_ATTRIBUTE_HIDDEN = 0x2
@@ -65,8 +66,8 @@ def attr_kind(attrs: int) -> str:
     return ""
 
 
-def make_checkbox_images(root: tk.Tk) -> tuple[tk.PhotoImage, tk.PhotoImage]:
-    """Draw 16x16 unchecked / checked checkbox images."""
+def make_checkbox_images(root: tk.Tk) -> dict[str, tk.PhotoImage]:
+    """Draw 16x16 checkbox images: 'off', and a checked box per status."""
     size = 16
 
     def base() -> tk.PhotoImage:
@@ -78,14 +79,18 @@ def make_checkbox_images(root: tk.Tk) -> tuple[tk.PhotoImage, tk.PhotoImage]:
         img.put("#c0c0c0", to=(13, 2, 14, 14))
         return img
 
-    unchecked = base()
-    checked = base()
-    checked.put("#3794ff", to=(3, 3, 13, 13))
-    # check mark
-    for x, y in [(5, 8), (6, 9), (7, 10), (8, 9), (9, 8), (10, 7), (11, 6),
-                 (5, 7), (6, 8), (7, 9), (8, 8), (9, 7), (10, 6), (11, 5)]:
-        checked.put("#ffffff", to=(x, y, x + 1, y + 1))
-    return unchecked, checked
+    def checked(fill: str) -> tk.PhotoImage:
+        img = base()
+        img.put(fill, to=(3, 3, 13, 13))
+        for x, y in [(5, 8), (6, 9), (7, 10), (8, 9), (9, 8), (10, 7), (11, 6),
+                     (5, 7), (6, 8), (7, 9), (8, 8), (9, 7), (10, 6), (11, 5)]:
+            img.put("#ffffff", to=(x, y, x + 1, y + 1))
+        return img
+
+    return {"off": base(),
+            DONE: checked(COLOR_CHECK_DONE),          # everything below is done
+            SCANNING: checked(COLOR_SCANNING),        # something below still runs
+            CANCELLED: checked(COLOR_CANCELLED)}      # something below is partial
 
 
 class App:
@@ -111,7 +116,7 @@ class App:
         root.configure(bg=BG)
         self._style()
 
-        self.img_off, self.img_on = make_checkbox_images(root)
+        self.img = make_checkbox_images(root)
         self._build_ui()
         self._load_drives()
         self._after_id = self.root.after(REFRESH_MS, self._refresh)
@@ -213,7 +218,7 @@ class App:
                 label = f"{drive}   ({human(used)} used of {human(total)}, {human(free)} free)"
             except OSError:
                 label = f"{drive}   (not ready)"
-            iid = self.tree.insert("", "end", text=" " + label, image=self.img_off,
+            iid = self.tree.insert("", "end", text=" " + label, image=self.img["off"],
                                    tags=("drive",))
             self._register_folder(iid, drive)
 
@@ -255,7 +260,7 @@ class App:
 
         parent_checked = self._effectively_checked(path)
         for name, full, kind in sorted(dirs, key=lambda d: d[0].lower()):
-            img = self.img_on if parent_checked else self.img_off
+            img = self.img[SCANNING] if parent_checked else self.img["off"]
             child = self.tree.insert(iid, "end", text=" " + name, image=img,
                                      tags=("idle" + kind,))
             self._register_folder(child, full, kind)
@@ -305,13 +310,21 @@ class App:
         self._update_check_images()
 
     def _update_check_images(self) -> None:
-        for iid in self.folder_items:
+        for iid in list(self.folder_items):
             if self.tree.exists(iid):
-                on = self._effectively_checked(self.path_of[iid])
-                self.tree.item(iid, image=self.img_on if on else self.img_off)
+                self._render(iid)
+
+    def _check_image(self, path: str, state: str | None) -> tk.PhotoImage:
+        """Checkbox for a folder: empty if unchecked, else colored by the
+        status of the folder and everything below it."""
+        if not self._effectively_checked(path):
+            return self.img["off"]
+        if state is None:   # not reached yet, or not scannable (junction)
+            return self.img[SCANNING] if self.scanner.covered(path) else self.img[DONE]
+        return self.img[state]
 
     # ------------------------------------------------------------ rendering
-    def _row_for_folder(self, iid: str) -> tuple[tuple, tuple]:
+    def _row_for_folder(self, iid: str) -> tuple[tuple, tuple, str | None]:
         path = self.path_of[iid]
         st = self.scanner.get(path)
         base_tag = "drive" if self.tree.parent(iid) == "" else "idle"
@@ -319,8 +332,8 @@ class App:
         state = self.scanner.state(path)   # includes everything below it
         if st is None:
             if state == SCANNING:          # queued behind scans inside it
-                return ("", "", "", "", "scanning…"), (SCANNING + kind,)
-            return ("", "", "", "", ""), (base_tag + kind,)
+                return ("", "", "", "", "scanning…"), (SCANNING + kind,), state
+            return ("", "", "", "", ""), (base_tag + kind,), None
         pct = self._pct(iid, st.size)
         state = state or st.state
         if state == SCANNING:
@@ -332,7 +345,7 @@ class App:
         if st.errors:
             status += f"  ({st.errors} unreadable)"
         values = (human(st.size), pct, f"{st.files:,}", f"{st.folders:,}", status)
-        return values, (state + kind,)
+        return values, (state + kind,), state
 
     def _pct(self, iid: str, size: int) -> str:
         parent = self.tree.parent(iid)
@@ -345,16 +358,19 @@ class App:
 
     def _render(self, iid: str) -> None:
         if iid in self.folder_items:
-            values, tags = self._row_for_folder(iid)
-        elif iid in self.file_size:
+            values, tags, state = self._row_for_folder(iid)
+            image = self._check_image(self.path_of[iid], state)
+            if self.last_render.get(iid) != (values, tags, image):
+                self.last_render[iid] = (values, tags, image)
+                self.tree.item(iid, values=values, tags=tags, image=image)
+            return
+        if iid in self.file_size:
             size = self.file_size[iid]
             values = (human(size), self._pct(iid, size), "", "", "file")
             tags = ("file" + self.kind.get(iid, ""),)
-        else:
-            return
-        if self.last_render.get(iid) != (values, tags):
-            self.last_render[iid] = (values, tags)
-            self.tree.item(iid, values=values, tags=tags)
+            if self.last_render.get(iid) != (values, tags):
+                self.last_render[iid] = (values, tags)
+                self.tree.item(iid, values=values, tags=tags)
 
     def _render_children(self, iid: str) -> None:
         for child in self.tree.get_children(iid):
