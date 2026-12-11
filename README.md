@@ -35,6 +35,20 @@ or double-click `run.bat`.
     Anything Windows refuses (system files, files in use, no permission) is reported
     and left alone. The app never asks for administrator rights; use Explorer for that.
 
+## Build an executable
+
+Commit first, then double-click `build.bat` (or run it from a terminal). It:
+
+1. warns and asks if there are uncommitted changes (the exe should match a commit),
+2. runs the tests and stops if any fail,
+3. builds a single-file `SpaceSleuth.exe` with PyInstaller in a private `.venv-build`
+   (nothing is installed into your normal Python),
+4. saves it as `releases\SpaceSleuth-<commit date>-<hash>.exe`, plus
+   `releases\SpaceSleuth.exe` as the latest build.
+
+The commit is shown in the window title, so you can tell which build is running.
+`build\`, `releases\` and `.venv-build\` are not committed.
+
 ## Tests
 
 ```powershell

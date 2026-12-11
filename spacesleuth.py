@@ -102,7 +102,11 @@ class App:
         self.deleting = 0
         self.sort_by_size = False
 
-        root.title("SpaceSleuth")
+        try:
+            from _build_info import COMMIT  # written by build.bat
+            root.title(f"SpaceSleuth  {COMMIT}")
+        except ImportError:
+            root.title("SpaceSleuth")
         root.geometry("1100x700")
         root.configure(bg=BG)
         self._style()
